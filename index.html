@@ -1191,7 +1191,7 @@ function seedStamp(){                       // 파일 명단의 지문
    개인정보가 공개된 파일에 남지 않도록 하기 위해서입니다. */
 const SEED=[];
 const ADMIN_PIN="29bdd7c6";   // 관리자 비밀번호 해시
-const APP_VER="12.2";   // 파일을 고칠 때마다 이 값을 바꿉니다
+const APP_VER="12.3";   // 파일을 고칠 때마다 이 값을 바꿉니다
 const API_URL="https://script.google.com/macros/s/AKfycbxkABLLzLjUGReLibNLNguZ72Paw7imBmMxNS6slvcyrZhZRZp9nQdABLtk84OLhmUHzQ/exec";                       // 구글 스프레드시트 웹앱 주소 (배포 후 여기에 넣습니다)
 const API_KEY="kac-hangi-meal-2340";    // 서버 코드의 KEY 와 같아야 합니다
 const DEADLINE=[16,0];   // 석식 예약 마감 시각 (16:00)
@@ -1229,7 +1229,7 @@ async function load(){
     const c=decodeURIComponent(location.hash.slice(1)).trim();
     if(/^[A-Za-z0-9-]{2,20}$/.test(c)){ db.mode="user"; db.myCode=c; }
   }
-  db.reserve=db.reserve||{}; db.lock=db.lock||{}; db.queue=db.queue||[]; db.conf=db.conf||{}; db.rq=db.rq||[];
+  db.reserve=db.reserve||{}; db.lock=db.lock||{}; db.queue=db.queue||[]; db.conf=db.conf||{}; db.rq=db.rq||[]; db.dq=db.dq||[];
   // 저장 공간이 차기 전에 미리 오래된 기록을 비웁니다 (서버 자료는 그대로입니다)
   if(dbBytes()>2600000){
     const n=purgeOld(dbBytes()>3600000?3:6,true);
@@ -1779,19 +1779,40 @@ async function removePerson(p){
   db.roster=db.roster.filter(x=>x!==p);
   db.rq=(db.rq||[]).filter(x=>String(x.code||"").trim()!==code);   // 보류분에서도 뺍니다
   persist(); drawRoster();
-  if(!apiBase()){ toast(`${nm} 님을 지웠습니다 (서버에 연결되면 반영됩니다)`); return; }
+  if(!apiBase()){ delQueue(code,nm); toast(`${nm} 님을 지웠습니다 (서버에 연결되면 반영됩니다)`); return; }
   try{
-    if(newServer()){
-      await apiCall({action:"rosterDel",codes:[code],name:nm});
-      toast(`${nm} 님을 지웠습니다. 다른 기기에서도 사라집니다`);
-    }else{
-      await pushRoster(true);
-      toast(`${nm} 님을 지웠습니다. 서버 코드를 새로 배포하시면 더 확실합니다`);
-    }
+    await delOnServer(code,nm);
+    toast(`${nm} 님을 지웠습니다. 다른 기기에서도 사라집니다`);
     if(typeof drawRosterSync==="function" && $("rosterSyncState")) drawRosterSync();
   }catch(e){
-    toast("서버에서 지우지 못했습니다 · "+((e&&e.message)||e));
+    // 지금 못 보냈습니다. 적어 두고 연결되면 스스로 다시 보냅니다.
+    // 안 그러면 이 기기에서만 사라지고, 다음 동기화 때 되살아납니다.
+    delQueue(code,nm);
+    toast(`${nm} 님을 지웠습니다. 서버에는 연결되면 반영됩니다`);
   }
+}
+
+/* --- 서버에서 한 사람을 지웁니다 --- */
+async function delOnServer(code,nm){
+  if(newServer()) return await apiCall({action:"rosterDel",codes:[code],name:nm||""});
+  return await pushRoster(true);          // 옛 서버면 전체 올리기로 대신합니다
+}
+function delQueue(code,nm){
+  db.dq=db.dq||[];
+  if(!db.dq.some(x=>String(x.code)===String(code))) db.dq.push({code:String(code),name:nm||""});
+  persist();
+}
+/* --- 못 보낸 삭제를 다시 보냅니다 --- */
+async function flushDel(){
+  if(!apiBase()||curMode()!=="admin"||!(db.dq||[]).length) return 0;
+  const list=db.dq.slice(); let n=0;
+  for(const d of list){
+    try{ await delOnServer(d.code,d.name);
+      db.dq=db.dq.filter(x=>String(x.code)!==String(d.code)); n++; }
+    catch(e){ break; }
+  }
+  if(n){ persist(); drawRoster(); }
+  return n;
 }
 
 /* --- 서버에 못 올린 사람을 적어 두었다가 스스로 다시 올립니다 --- */
@@ -1843,7 +1864,7 @@ async function kioskHandover(){
       if(lastPush.err) break;
     }
     try{ await pullRoster(); }catch(e){}         // 명단을 서버와 맞춥니다
-    await flushRoster();                         // 못 올린 사내강사도 함께
+    await flushDel(); await flushRoster();                         // 못 올린 사내강사도 함께
     drawRoster();
     const n=db.queue.length, m=(db.rq||[]).length;
     if(!n && !m){
@@ -1964,9 +1985,14 @@ async function pullRoster(readOnly){
     // 그래서 담당자가 퇴사자를 지워도, 지난 명단을 들고 있던 다른 기기가
     // 그 사람을 다시 올려서 계속 되살아났습니다.
     const key=x=>String(x.code||"").trim();
-    const rc=new Set(remote.map(key));
-    const pend=(db.rq||[]).filter(x=>!rc.has(key(x)));
-    db.roster=remote.concat(pend); persist();
+    // 아직 서버에 못 보낸 «삭제»는 받아올 때도 빼 둡니다.
+    // 안 그러면 지운 사람이 화면에 다시 나타납니다.
+    const gone=new Set((db.dq||[]).map(x=>String(x.code).trim()));
+    const live=remote.filter(x=>!gone.has(key(x)));
+    const rc=new Set(live.map(key));
+    const pend=(db.rq||[]).filter(x=>!rc.has(key(x)) && !gone.has(key(x)));
+    db.roster=live.concat(pend); persist();
+    flushDel();                      // 남은 삭제를 이때 다시 보냅니다
   }catch(e){}
 }
 
@@ -2328,15 +2354,15 @@ $("rAdd").onclick=()=>{
 function drawQueue(){
   const n=db.queue.length, box=$("queueState");
   if(!box) return;
-  const rn=(db.rq||[]).length;
-  let head = (n||rn)
-    ? `<span style="color:var(--amber)">아직 서버로 보내지 못한 기록 ${n}건${rn?` · 명단 ${rn}명`:""}</span>`
+  const rn=(db.rq||[]).length, dn=(db.dq||[]).length;
+  let head = (n||rn||dn)
+    ? `<span style="color:var(--amber)">아직 서버로 보내지 못한 기록 ${n}건${rn?` · 명단 ${rn}명`:""}${dn?` · 삭제 ${dn}명`:""}</span>`
     : `<span style="color:var(--green)">기록과 명단이 모두 서버에 올라가 있습니다.</span>`;
   if(lastPush.err) head += `<div style="width:100%;color:var(--red);font-size:12.5px;margin-top:6px;white-space:pre-line">마지막 전송 실패 ${lastPush.t}\n${lastPush.err}</div>`;
   else if(lastPush.t) head += `<div style="width:100%;color:var(--dim);font-size:12.5px;margin-top:6px">마지막 전송 ${lastPush.t} · ${lastPush.n}건</div>`;
-  box.innerHTML = head + ((n||rn)?`<button class="btn quiet" id="qFlush" style="min-height:40px;padding:0 14px;font-size:13px">지금 보내기</button>`:"")+
+  box.innerHTML = head + ((n||rn||dn)?`<button class="btn quiet" id="qFlush" style="min-height:40px;padding:0 14px;font-size:13px">지금 보내기</button>`:"")+
     `<button class="btn quiet" id="qTest" style="min-height:40px;padding:0 14px;font-size:13px">서버 저장 시험</button>`;
-  if($("qFlush")) $("qFlush").onclick=async()=>{ await flushQueue(); await flushRoster(); drawQueue();
+  if($("qFlush")) $("qFlush").onclick=async()=>{ await flushQueue(); await flushDel(); await flushRoster(); drawQueue();
     toast(db.queue.length?`${db.queue.length}건이 아직 남았습니다`:"모두 보냈습니다"); };
   $("qTest").onclick=async()=>{
     box.innerHTML="시험하는 중…";
@@ -3433,7 +3459,7 @@ function checkMealWindow(){
                 `<button type="button">${t}으로 바꾸기</button>`;
   bar.querySelector("button").onclick=()=>{meal=t;render()};
 }
-setInterval(()=>{if(!apiBase())return; flushQueue(); flushRoster();},60000);
+setInterval(()=>{if(!apiBase())return; flushQueue(); flushDel(); flushRoster();},60000);
 
 /* 혹시 «바뀐 것 확인»을 놓쳤을 때를 대비한 안전망. 15분에 한 번만 통째로 맞춥니다. */
 async function syncGuard(){
