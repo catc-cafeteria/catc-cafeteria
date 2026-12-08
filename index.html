@@ -1191,7 +1191,7 @@ function seedStamp(){                       // 파일 명단의 지문
    개인정보가 공개된 파일에 남지 않도록 하기 위해서입니다. */
 const SEED=[];
 const ADMIN_PIN="29bdd7c6";   // 관리자 비밀번호 해시
-const APP_VER="12.1";   // 파일을 고칠 때마다 이 값을 바꿉니다
+const APP_VER="12.2";   // 파일을 고칠 때마다 이 값을 바꿉니다
 const API_URL="https://script.google.com/macros/s/AKfycbxkABLLzLjUGReLibNLNguZ72Paw7imBmMxNS6slvcyrZhZRZp9nQdABLtk84OLhmUHzQ/exec";                       // 구글 스프레드시트 웹앱 주소 (배포 후 여기에 넣습니다)
 const API_KEY="kac-hangi-meal-2340";    // 서버 코드의 KEY 와 같아야 합니다
 const DEADLINE=[16,0];   // 석식 예약 마감 시각 (16:00)
@@ -1715,7 +1715,7 @@ async function pullResv(quiet){
 }
 
 /** 명단을 서버와 맞춥니다 (직원 폰에도 새 명단이 자동 반영됩니다) */
-let lastRosterPush={t:"",err:"",n:0};
+let lastRosterPush={t:"",err:"",n:0}, lastBlocked=[];
 /* 명단은 한 번에 보냅니다. 나눠 보내면 서버가 서로 기다리다 시간이 초과됩니다. */
 async function pushRoster(loud){
   if(!apiBase()) return 0;
@@ -1726,6 +1726,14 @@ async function pushRoster(loud){
     if(!j||!j.ok) throw new Error("서버가 저장을 확인해 주지 않았습니다");
     const sent=(j.count!==undefined)?j.count:all.length;
     lastRosterPush={t:hm(),err:"",n:sent};
+    // 서버가 «삭제 명단»에 있는 사람을 걸러냈으면 이 기기에서도 지웁니다
+    lastBlocked=(j.blockedCodes||[]);
+    if(lastBlocked.length){
+      const cut=new Set(lastBlocked.map(String));
+      db.roster=db.roster.filter(x=>!cut.has(String(x.code).trim()));
+      db.rq=(db.rq||[]).filter(x=>!cut.has(String(x.code||"").trim()));
+      persist(); drawRoster();
+    }
     if(sent){ db.seedFresh=false; persist(); }
     return sent;
   }catch(e){
@@ -1736,17 +1744,54 @@ async function pushRoster(loud){
 }
 /* --- 명단을 «지우지 않고» 올립니다: 서버 것을 먼저 받아 합친 뒤 보냅니다 --- */
 async function safeRosterPush(loud){
+  // 서버 명단을 받아 «아직 못 올린 추가분»만 얹어서 올립니다.
+  // 로컬 명단을 통째로 올리면 다른 기기에서 지운 퇴사자가 되살아납니다.
   try{
     const j=await apiCall({action:"roster"});
     const remote=(j&&j.roster)||[];
     if(remote.length){
       const key=x=>String(x.code||"").trim();
-      const mine=new Set(db.roster.map(key));
-      const add=remote.filter(x=>!mine.has(key(x)));
-      if(add.length){ db.roster=db.roster.concat(add); persist(); }
+      const rc=new Set(remote.map(key));
+      const pend=(db.rq||[]).filter(x=>!rc.has(key(x)));
+      db.roster=remote.concat(pend); persist();
     }
   }catch(e){}          // 못 받아도 올리기는 시도합니다
   return await pushRoster(loud);
+}
+
+/* --- 한 사람을 넣습니다. 명단 전체를 덮어쓰지 않아 다른 기기와 부딪히지 않습니다 --- */
+function newServer(){ return (Number(db.sver)||0)>=39; }
+async function addPerson(p){
+  if(!apiBase()) return 0;
+  if(newServer()){
+    const j=await apiCall({action:"rosterAdd",roster:[{code:p.code,name:p.name,
+      dept:p.dept||"",guest:!!p.guest,sub:!!p.sub}]});
+    if(j&&j.freed) toast(`${p.name} 님을 삭제 명단에서 풀고 다시 넣었습니다`);
+    lastRosterPush={t:hm(),err:"",n:(j&&j.rows)||0};
+    return 1;
+  }
+  return await safeRosterPush(true);
+}
+
+/* --- 퇴사자를 지웁니다. 서버가 적어 두어 다른 기기에서 되살아나지 않습니다 --- */
+async function removePerson(p){
+  const code=String(p.code||"").trim(), nm=p.name||code;
+  db.roster=db.roster.filter(x=>x!==p);
+  db.rq=(db.rq||[]).filter(x=>String(x.code||"").trim()!==code);   // 보류분에서도 뺍니다
+  persist(); drawRoster();
+  if(!apiBase()){ toast(`${nm} 님을 지웠습니다 (서버에 연결되면 반영됩니다)`); return; }
+  try{
+    if(newServer()){
+      await apiCall({action:"rosterDel",codes:[code],name:nm});
+      toast(`${nm} 님을 지웠습니다. 다른 기기에서도 사라집니다`);
+    }else{
+      await pushRoster(true);
+      toast(`${nm} 님을 지웠습니다. 서버 코드를 새로 배포하시면 더 확실합니다`);
+    }
+    if(typeof drawRosterSync==="function" && $("rosterSyncState")) drawRosterSync();
+  }catch(e){
+    toast("서버에서 지우지 못했습니다 · "+((e&&e.message)||e));
+  }
 }
 
 /* --- 서버에 못 올린 사람을 적어 두었다가 스스로 다시 올립니다 --- */
@@ -1763,6 +1808,16 @@ async function flushRoster(){
   try{
     db.rq.forEach(p=>{ if(!db.roster.some(x=>String(x.code)===String(p.code))) db.roster.push(p); });
     persist();
+    if(newServer()){
+      // 한 사람씩 넣으면 다른 기기의 명단을 건드리지 않습니다
+      const list=db.rq.slice();
+      for(const p of list){
+        try{ await addPerson(p); db.rq=db.rq.filter(x=>String(x.code)!==String(p.code)); }
+        catch(e){ break; }
+      }
+      persist(); drawRoster();
+      return list.length-(db.rq||[]).length;
+    }
     const n=await safeRosterPush(false);
     if(n){ db.rq=[]; persist(); drawRoster(); }
     return n;
@@ -1903,17 +1958,15 @@ async function pullRoster(readOnly){
     const j=await apiCall({action:"roster"});
     const remote=(j&&j.roster)||[];
     if(!remote.length) return;
-    // 이 기기에만 있는 사람(방금 등록한 사내강사 등)이 있으면 덮어쓰지 않고 올립니다
-    const rc=new Set(remote.map(x=>String(x.code)));
-    const onlyHere=db.roster.filter(x=>!rc.has(String(x.code)));
-    if(onlyHere.length){
-      const merged=remote.concat(onlyHere);
-      db.roster=merged; persist();
-      // 주기 확인일 때는 되올리지 않습니다. 되올리면 담당자가 지운 사람이 되살아납니다.
-      if(!readOnly){ try{ await pushRoster(true); }catch(e){} }
-      return;
-    }
-    db.roster=remote; persist();
+    // 서버 명단을 그대로 따릅니다. 아직 못 올린 추가분만 지킵니다.
+    //
+    // 예전에는 «이 기기에만 있는 사람»을 모두 새로 추가된 사람으로 보고 되올렸습니다.
+    // 그래서 담당자가 퇴사자를 지워도, 지난 명단을 들고 있던 다른 기기가
+    // 그 사람을 다시 올려서 계속 되살아났습니다.
+    const key=x=>String(x.code||"").trim();
+    const rc=new Set(remote.map(key));
+    const pend=(db.rq||[]).filter(x=>!rc.has(key(x)));
+    db.roster=remote.concat(pend); persist();
   }catch(e){}
 }
 
@@ -2263,8 +2316,12 @@ $("rAdd").onclick=()=>{
   const dup=findPerson(code);
   if(dup){toast(`사번 ${code}는 이미 ${dup.name} 님입니다`);return}
   const sub=$("rSub").checked;
-  db.roster.push(sub?{code,name,dept,sub:true}:{code,name,dept});
-  persist(); pushRoster(); drawRoster();
+  const np=sub?{code,name,dept,sub:true}:{code,name,dept};
+  db.roster.push(np); rosterQueue(np); persist(); drawRoster();
+  addPerson(np)
+    .then(()=>{ db.rq=(db.rq||[]).filter(x=>String(x.code)!==String(code)); persist();
+      if(typeof drawRosterSync==="function" && $("rosterSyncState")) drawRosterSync(); })
+    .catch(e=>toast("아직 서버에 올리지 못했습니다. 연결되면 자동으로 다시 올립니다"));
   $("rName").value="";$("rDept").value="";$("rCode").value="";$("rName").focus();
   toast(`${name} 님을 ${sub?"자회사 직원으로 ":""}추가했습니다`);
 };
@@ -2875,12 +2932,15 @@ $("rosterPush").onclick=async()=>{
   $("rosterSyncState").textContent="올리는 중…";
   try{
     const sent=await pushRoster(true);
+    const bl=lastBlocked.slice();
     const j=await apiCall({action:"roster"});
     const n=(j&&j.roster||[]).length;
     const ok = n===db.roster.length;
     $("rosterSyncState").textContent=
       (ok ? "서버에 올렸습니다." : "올렸지만 서버 인원이 다릅니다. 다시 눌러 보세요.")+
-      `\n보낸 인원 ${sent}명 · 서버 명단 ${n}명\n이 기기 명단 · `+countRoster();
+      `\n보낸 인원 ${sent}명 · 서버 명단 ${n}명\n이 기기 명단 · `+countRoster()+
+      (bl.length ? `\n\n이미 지운 사람 ${bl.length}명(${bl.join(", ")})은 올리지 않았습니다.\n`+
+                   `되살리시려면 명단 탭에서 «추가» 해 주세요.` : "");
     $("rosterSyncState").style.color = ok ? "var(--green)" : "var(--red)";
     toast(ok?"명단을 서버에 올렸습니다":"서버 인원이 맞지 않습니다");
   }catch(e){
@@ -3101,7 +3161,7 @@ function drawRosterList(){
   $("rosterList").querySelectorAll("button[data-i]").forEach(b=>b.onclick=async()=>{
     const p=m[+b.dataset.i];
     if(!await askOk(`${p.name} 님을 명단에서 지울까요?\n지난 식수 기록은 그대로 남습니다.`,"삭제")) return;
-    db.roster=db.roster.filter(x=>x!==p); persist(); pushRoster(); drawRoster();
+    removePerson(p);
   });
 }
 
@@ -3169,7 +3229,7 @@ function drawGuests(){
   $("guestList").querySelectorAll("button[data-i]").forEach(b=>b.onclick=async()=>{
     const p=g[+b.dataset.i];
     if(!await askOk(`${p.name} 님을 명단에서 지울까요?\n지난 식수 기록은 그대로 남습니다.`,"삭제")) return;
-    db.roster=db.roster.filter(x=>x!==p); persist(); pushRoster(); drawRoster();
+    removePerson(p);
   });
 }
 let openLog=null;   // 펼쳐 놓은 끼니 (날짜|끼니)
@@ -3238,7 +3298,9 @@ $("nAdd").onclick=()=>{
   if(p && p.name!==name){toast(`사번 ${code}는 이미 ${p.name} 님입니다`);return}
   if(!p){
     p={code,name,dept,guest:true};
-    db.roster.push(p); persist(); pushRoster(); drawRoster();
+    db.roster.push(p); rosterQueue(p); persist(); drawRoster();
+    addPerson(p).then(()=>{ db.rq=(db.rq||[]).filter(x=>String(x.code)!==String(code)); persist(); })
+      .catch(()=>{});
   }
   if(addRecord($("addDate").value,addMeal,p,$("addTime").value||hm())){
     beep("ok"); toast(`${name} 님을 ${addMeal}에 넣었습니다`);
@@ -3607,14 +3669,12 @@ $("gOk").onclick=()=>{
   if(dup && dup.name!==name){toast(`사번 ${code}는 이미 ${dup.name} 님입니다`);return}
   if(!dup){
     const np={code,name,dept,guest:true};
-    db.roster.push(np); persist(); drawRoster();
-    // 서버 명단을 먼저 받아 합친 뒤 올립니다. 실패하면 적어 두었다가 스스로 다시 올립니다.
-    safeRosterPush(true)
-      .then(()=>{ if(typeof drawRosterSync==="function" && $("rosterSyncState")) drawRosterSync(); })
-      .catch(e=>{
-        rosterQueue(np);
-        toast("명단을 아직 서버에 올리지 못했습니다. 연결되면 자동으로 다시 올립니다");
-      });
+    db.roster.push(np); rosterQueue(np); persist(); drawRoster();
+    // 그 사람만 넣습니다. 실패하면 적어 두었다가 스스로 다시 올립니다.
+    addPerson(np)
+      .then(()=>{ db.rq=(db.rq||[]).filter(x=>String(x.code)!==String(code)); persist();
+        if(typeof drawRosterSync==="function" && $("rosterSyncState")) drawRosterSync(); })
+      .catch(e=>toast("명단을 아직 서버에 올리지 못했습니다. 연결되면 자동으로 다시 올립니다"));
   }
   closeGuest(); lastCode=""; checkIn(code,"직접입력");
 };
