@@ -240,6 +240,26 @@
   .plist .movebox button:active{background:#33424F;color:var(--ink)}
   .plist .movebox button:disabled{opacity:.25}
   .plist .done{margin-left:auto;font-size:13px;color:var(--dim);padding:9px 4px}
+  /* 끌어서 옮기기 */
+  .plist .grip{width:30px;height:44px;flex:none;border:0;background:none;color:#55687C;
+    font-size:18px;line-height:1;padding:0;margin:0;cursor:grab;touch-action:none;
+    -webkit-user-select:none;user-select:none}
+  .plist .grip:active{color:var(--ink);cursor:grabbing}
+  .plist li.dragging{background:#223040;border-radius:10px;
+    box-shadow:0 6px 18px rgba(0,0,0,.45)}
+  .plist li.seprow{border:0;padding:16px 4px 2px;color:var(--dim);font-size:11.5px;
+    letter-spacing:.14em;gap:8px}
+  .plist li.seprow span{flex:none}
+  .plist li.seprow i{flex:1;height:1px;background:var(--line);font-style:normal}
+  /* 좁은 화면(휴대폰)에서는 ▲▼ 대신 끌어서 옮깁니다.
+     네 개를 다 넣으면 이름이 두 줄로 밀려 한 줄이 두 배로 높아집니다. */
+  .narrowonly{display:none}
+  @media (max-width:620px){
+    .plist .mv{display:none}
+    .wideonly{display:none}
+    .narrowonly{display:inline}
+    .plist .grip{width:34px;font-size:20px}
+  }
 
   .gtag{display:inline-block;font-size:11px;color:var(--amber);border:1px solid rgba(255,184,77,.4);
     border-radius:5px;padding:1px 5px;margin-left:6px;vertical-align:1px}
@@ -595,7 +615,7 @@
       </label>
 
       <div style="display:flex;justify-content:space-between;align-items:baseline;margin-top:20px;gap:12px;flex-wrap:wrap">
-        <span style="font-size:13.5px;color:var(--dim)">▲ ▼ 로 순서를 바꾸면 월 집계와 엑셀도 이 순서로 나옵니다</span>
+        <span style="font-size:13.5px;color:var(--dim)"><span class="wideonly">≡ 를 눌러 끌거나 ▲ ▼ 로</span><span class="narrowonly">≡ 를 눌러 끌어서</span> 순서를 바꿉니다. 월 집계와 엑셀도 이 순서로 나옵니다</span>
         <span style="display:flex;gap:8px">
           <button class="btn quiet" id="sortName" style="min-height:38px;padding:0 12px;font-size:13px">가나다순</button>
           <button class="btn quiet" id="sortCode" style="min-height:38px;padding:0 12px;font-size:13px">사번순</button>
@@ -1191,7 +1211,7 @@ function seedStamp(){                       // 파일 명단의 지문
    개인정보가 공개된 파일에 남지 않도록 하기 위해서입니다. */
 const SEED=[];
 const ADMIN_PIN="29bdd7c6";   // 관리자 비밀번호 해시
-const APP_VER="12.3";   // 파일을 고칠 때마다 이 값을 바꿉니다
+const APP_VER="12.4";   // 파일을 고칠 때마다 이 값을 바꿉니다
 const API_URL="https://script.google.com/macros/s/AKfycbxkABLLzLjUGReLibNLNguZ72Paw7imBmMxNS6slvcyrZhZRZp9nQdABLtk84OLhmUHzQ/exec";                       // 구글 스프레드시트 웹앱 주소 (배포 후 여기에 넣습니다)
 const API_KEY="kac-hangi-meal-2340";    // 서버 코드의 KEY 와 같아야 합니다
 const DEADLINE=[16,0];   // 석식 예약 마감 시각 (16:00)
@@ -1229,7 +1249,7 @@ async function load(){
     const c=decodeURIComponent(location.hash.slice(1)).trim();
     if(/^[A-Za-z0-9-]{2,20}$/.test(c)){ db.mode="user"; db.myCode=c; }
   }
-  db.reserve=db.reserve||{}; db.lock=db.lock||{}; db.queue=db.queue||[]; db.conf=db.conf||{}; db.rq=db.rq||[]; db.dq=db.dq||[];
+  db.reserve=db.reserve||{}; db.lock=db.lock||{}; db.queue=db.queue||[]; db.conf=db.conf||{}; db.rq=db.rq||[]; db.dq=db.dq||[]; db.oq=db.oq||[];
   // 저장 공간이 차기 전에 미리 오래된 기록을 비웁니다 (서버 자료는 그대로입니다)
   if(dbBytes()>2600000){
     const n=purgeOld(dbBytes()>3600000?3:6,true);
@@ -1734,7 +1754,7 @@ async function pushRoster(loud){
       db.rq=(db.rq||[]).filter(x=>!cut.has(String(x.code||"").trim()));
       persist(); drawRoster();
     }
-    if(sent){ db.seedFresh=false; persist(); }
+    if(sent){ db.seedFresh=false; db.oq=[]; persist(); }
     return sent;
   }catch(e){
     lastRosterPush={t:hm(),err:(e&&e.message)||String(e),n:0};
@@ -1803,6 +1823,14 @@ function delQueue(code,nm){
   persist();
 }
 /* --- 못 보낸 삭제를 다시 보냅니다 --- */
+/* 서버에 못 올린 «순서»를 다시 보냅니다.
+   이게 없으면 연결이 안 될 때 바꾼 순서가 다음 내려받기에 지워집니다. */
+async function flushOrder(){
+  if(!apiBase() || !((db.oq||[]).length)) return 0;
+  if(curMode()!=="admin") return 0;
+  try{ return await pushRoster(false); }catch(e){ return 0; }
+}
+
 async function flushDel(){
   if(!apiBase()||curMode()!=="admin"||!(db.dq||[]).length) return 0;
   const list=db.dq.slice(); let n=0;
@@ -1864,7 +1892,7 @@ async function kioskHandover(){
       if(lastPush.err) break;
     }
     try{ await pullRoster(); }catch(e){}         // 명단을 서버와 맞춥니다
-    await flushDel(); await flushRoster();                         // 못 올린 사내강사도 함께
+    await flushDel(); await flushRoster(); await flushOrder();     // 못 올린 사내강사·순서도 함께
     drawRoster();
     const n=db.queue.length, m=(db.rq||[]).length;
     if(!n && !m){
@@ -1959,6 +1987,7 @@ function dbBytes(){ try{ return JSON.stringify(db).length; }catch(e){ return 0; 
 
 async function pullRoster(readOnly){
   if(!apiBase()) return;
+  if(orderBusy) return;        // 방금 바꾼 순서를 서버의 지난 순서로 덮지 않습니다
   try{
     // 파일 명단이 새것이면 받아오지 않고 올립니다
     if(db.seedFresh){
@@ -1991,8 +2020,17 @@ async function pullRoster(readOnly){
     const live=remote.filter(x=>!gone.has(key(x)));
     const rc=new Set(live.map(key));
     const pend=(db.rq||[]).filter(x=>!rc.has(key(x)) && !gone.has(key(x)));
-    db.roster=live.concat(pend); persist();
+    let next=live.concat(pend);
+    // 아직 서버에 못 올린 «내가 바꾼 순서»가 있으면 그 차례를 지킵니다.
+    // 서버 차례를 그대로 따르면 방금 바꾼 순서가 되돌아갑니다.
+    if((db.oq||[]).length){
+      const want=new Map(db.oq.map((c,i)=>[String(c).trim(),i]));
+      next=next.slice().sort((a,b)=>
+        (want.has(key(a))?want.get(key(a)):1e9)-(want.has(key(b))?want.get(key(b)):1e9));
+    }
+    db.roster=next; persist();
     flushDel();                      // 남은 삭제를 이때 다시 보냅니다
+    flushOrder();                    // 남은 순서도 이때 다시 보냅니다
   }catch(e){}
 }
 
@@ -2362,7 +2400,7 @@ function drawQueue(){
   else if(lastPush.t) head += `<div style="width:100%;color:var(--dim);font-size:12.5px;margin-top:6px">마지막 전송 ${lastPush.t} · ${lastPush.n}건</div>`;
   box.innerHTML = head + ((n||rn||dn)?`<button class="btn quiet" id="qFlush" style="min-height:40px;padding:0 14px;font-size:13px">지금 보내기</button>`:"")+
     `<button class="btn quiet" id="qTest" style="min-height:40px;padding:0 14px;font-size:13px">서버 저장 시험</button>`;
-  if($("qFlush")) $("qFlush").onclick=async()=>{ await flushQueue(); await flushDel(); await flushRoster(); drawQueue();
+  if($("qFlush")) $("qFlush").onclick=async()=>{ await flushQueue(); await flushDel(); await flushRoster(); await flushOrder(); drawQueue();
     toast(db.queue.length?`${db.queue.length}건이 아직 남았습니다`:"모두 보냈습니다"); };
   $("qTest").onclick=async()=>{
     box.innerHTML="시험하는 중…";
@@ -3147,6 +3185,129 @@ $("apiSave").onclick=async()=>{
 $("apiClear").onclick=()=>{db.api=""; persist(); drawApi(); toast("연결을 끊었습니다")};
 
 /** 목록에서 위아래로 옮깁니다. 월 집계와 엑셀도 이 순서를 따릅니다. */
+/* 순서를 바꾼 뒤 서버에 저장합니다.
+   잇따라 바꾸면 마지막에 한 번만 보냅니다. 저장이 끝날 때까지는
+   서버 명단을 받아와 덮어쓰지 않습니다 (덮으면 방금 바꾼 순서가 되돌아갑니다). */
+let orderTimer=null, orderBusy=false;
+function saveOrderSoon(){
+  clearTimeout(orderTimer);
+  orderBusy=true;
+  orderTimer=setTimeout(async()=>{
+    // 보내기 전에 먼저 «아직 못 올린 순서»로 적어 둡니다.
+    // 그래야 못 올리더라도 다음 내려받기에 되돌아가지 않습니다.
+    db.oq=db.roster.map(p=>String(p.code).trim());
+    persist();
+    try{
+      const n=await pushRoster(true);
+      if(!n) throw new Error("서버가 저장을 확인해 주지 않았습니다");
+      toast("순서를 저장했습니다");
+    }catch(e){
+      toast("순서는 이 기기에 저장했습니다. 연결되면 서버에 올립니다");
+    }finally{ orderBusy=false;
+      if(typeof drawRosterSync==="function" && $("rosterSyncState")) drawRosterSync(); }
+  },800);
+}
+
+/* 화면에 보이는 차례 그대로 명단을 다시 짭니다 */
+function applyOrderFromDom(){
+  const read=sel=>[...document.querySelectorAll(sel+" li[data-code]")].map(li=>li.dataset.code);
+  const codes=read("#rosterList").concat(read("#guestList"));
+  // 그냥 손잡이를 톡 건드린 경우에는 서버에 괜히 올리지 않습니다
+  const now=db.roster.map(p=>String(p.code).trim());
+  if(codes.length===now.length && codes.every((c,i)=>String(c).trim()===now[i])) return;
+  const by=new Map(db.roster.map(p=>[String(p.code).trim(),p]));
+  const lined=codes.map(c=>by.get(c)).filter(Boolean);
+  const seen=new Set(lined.map(p=>String(p.code).trim()));
+  const rest=db.roster.filter(p=>!seen.has(String(p.code).trim()));
+  db.roster=lined.concat(rest);
+  persist(); drawRoster(); saveOrderSoon();
+}
+
+/* 손잡이를 끌어 옮깁니다. 마우스와 손가락 모두 됩니다.
+   명단이 길면 화면 끝에서 저절로 따라 내려가고 올라갑니다. */
+let dragging=null, dragTimer=null;
+
+function scrollBox(el){
+  for(let n=el.parentElement;n;n=n.parentElement){
+    const s=getComputedStyle(n).overflowY;
+    if((s==="auto"||s==="scroll") && n.scrollHeight>n.clientHeight+2) return n;
+  }
+  return null;                       // 창 전체가 움직입니다
+}
+
+function placeDrag(){
+  if(!dragging) return;
+  const li=dragging.li;
+  // 끌고 있는 줄을 잠깐 투명하게 해서 그 아래에 무엇이 있는지 봅니다
+  const keep=li.style.pointerEvents; li.style.pointerEvents="none";
+  const el=document.elementFromPoint(dragging.x,dragging.y);
+  li.style.pointerEvents=keep;
+  const t=el&&el.closest?el.closest("li[data-code]"):null;
+  if(!t||t===li) return;
+  if(t.parentNode!==li.parentNode) return;        // 다른 목록으로는 못 넘어갑니다
+  if(t.dataset.band!==dragging.band) return;      // 직원·자회사·사내강사 칸은 섞지 않습니다
+  const r=t.getBoundingClientRect();
+  t.parentNode.insertBefore(li,(dragging.y>r.top+r.height/2)?t.nextSibling:t);
+}
+
+function dragStep(){
+  if(!dragging) return;
+  const sc=dragging.sc;
+  // 움직이는 영역의 위아래 끝을 기준으로 삼습니다 (창 전체가 아니라)
+  const r=sc?sc.getBoundingClientRect():{top:0,bottom:window.innerHeight};
+  const pad=Math.max(40,Math.min(96,(r.bottom-r.top)/4));
+  const y=dragging.y;
+  let d=0;
+  if(y<r.top+pad)         d=-Math.ceil(14*Math.min(1,(r.top+pad-y)/pad));
+  else if(y>r.bottom-pad) d= Math.ceil(14*Math.min(1,(y-r.bottom+pad)/pad));
+  if(d){ if(sc) sc.scrollTop+=d; else window.scrollBy(0,d); }
+  placeDrag();
+}
+
+function endDrag(){
+  if(!dragging) return;
+  clearInterval(dragTimer); dragTimer=null;
+  dragging.li.classList.remove("dragging");
+  dragging.li.style.pointerEvents="";
+  dragging=null;
+  applyOrderFromDom();
+}
+
+/* 손가락을 따라다니는 일은 «문서 전체»가 맡습니다.
+   줄을 옮기는 순간 손잡이는 손가락 추적 권한을 잃기 때문에,
+   손잡이에만 걸어 두면 손을 떼는 신호를 놓쳐 계속 잡고 있게 됩니다. */
+let dragWired=false;
+function wireDrag(){
+  if(dragWired) return; dragWired=true;
+  const move=e=>{
+    if(!dragging) return;
+    e.preventDefault();
+    dragging.x=e.clientX; dragging.y=e.clientY;
+    placeDrag();
+  };
+  document.addEventListener("pointermove",move,{passive:false});
+  document.addEventListener("pointerup",endDrag);
+  document.addEventListener("pointercancel",endDrag);
+  // 창이 가려지거나 손가락 신호를 놓쳐도 반드시 풀립니다
+  window.addEventListener("blur",endDrag);
+  document.addEventListener("visibilitychange",()=>{ if(document.hidden) endDrag(); });
+}
+
+function makeSortable(ul){
+  if(!ul) return;
+  wireDrag();
+  ul.querySelectorAll(".grip").forEach(g=>{
+    g.addEventListener("pointerdown",e=>{
+      const li=g.closest("li"); if(!li) return;
+      e.preventDefault();
+      dragging={li,band:li.dataset.band,x:e.clientX,y:e.clientY,sc:scrollBox(li)};
+      li.classList.add("dragging");
+      if(navigator.vibrate) navigator.vibrate(8);
+      clearInterval(dragTimer); dragTimer=setInterval(dragStep,16);
+    });
+  });
+}
+
 function groupOf(p){
   if(p.guest) return db.roster.filter(x=>x.guest);
   return db.roster.filter(x=>!x.guest && !!x.sub===!!p.sub);
@@ -3157,39 +3318,52 @@ function movePerson(p,dir){
   if(to<0||to>=group.length) return;
   const a=db.roster.indexOf(p), b=db.roster.indexOf(group[to]);
   db.roster[a]=group[to]; db.roster[b]=p;
-  persist(); pushRoster(); drawRoster();
+  persist(); drawRoster(); saveOrderSoon();
 }
 function drawRosterList(){
-  const m=db.roster.filter(p=>!p.guest);
+  const ul=$("rosterList");
   if(!db.roster.length && apiBase()){
-    $("rosterList").innerHTML=`<li style="color:var(--dim);justify-content:center;padding:22px 0">서버에서 명단을 받아오는 중입니다…</li>`;
+    ul.innerHTML=`<li style="color:var(--dim);justify-content:center;padding:22px 0">서버에서 명단을 받아오는 중입니다…</li>`;
     return;
   }
-  let n1=0,n2=0;
-  $("rosterList").innerHTML=m.length? m.map((p,i)=>{
-    const ord = p.sub ? ++n2 : ++n1;
-    const group=db.roster.filter(x=>!x.guest && !!x.sub===!!p.sub);
-    const at=group.indexOf(p);
-    return `<li><span class="ord">${ord}</span>
+  // 월 집계가 직원과 자회사를 따로 묶으므로, 명단 화면도 똑같이 나눠 보여 줍니다.
+  // 예전에는 한 줄로 섞어 보여 주면서 ▲▼ 는 같은 구분끼리만 움직여,
+  // 목록 가운데 사람인데 ▲ 가 꺼져 있거나 한 번에 두 칸을 건너뛰었습니다.
+  const main=db.roster.filter(p=>!p.guest&&!p.sub);
+  const subs=db.roster.filter(p=>!p.guest&&p.sub);
+  if(!main.length&&!subs.length){
+    ul.innerHTML=`<li style="color:var(--dim);justify-content:center;padding:22px 0">등록된 직원이 없습니다</li>`;
+    return;
+  }
+  const row=(p,i,n,band)=>`<li data-code="${esc(String(p.code).trim())}" data-band="${band}">
+     <button class="grip" title="끌어서 옮기기">≡</button>
+     <span class="ord">${i+1}</span>
      <span><span class="pn">${esc(p.name)}</span>
      <span class="pd">${esc(p.dept||"소속 없음")} · <em>${esc(p.code)}</em>${p.sub?' <span class="stag">자회사</span>':""}</span></span>
      <span class="movebox">
-       <button data-u="${i}" ${at===0?"disabled":""}>▲</button>
-       <button data-d="${i}" ${at===group.length-1?"disabled":""}>▼</button>
-       <button data-e="${i}" style="width:auto;padding:0 13px;font-size:13.5px">수정</button>
-       <button data-i="${i}" class="cancel" style="width:auto;padding:0 13px;font-size:13.5px">삭제</button>
+       <button class="mv" data-u="${band}:${i}" ${i===0?"disabled":""}>▲</button>
+       <button class="mv" data-d="${band}:${i}" ${i===n-1?"disabled":""}>▼</button>
+       <button data-e="${band}:${i}" style="width:auto;padding:0 13px;font-size:13.5px">수정</button>
+       <button data-i="${band}:${i}" class="cancel" style="width:auto;padding:0 13px;font-size:13.5px">삭제</button>
      </span></li>`;
-  }).join("")
-    : `<li style="color:var(--dim);justify-content:center;padding:22px 0">등록된 직원이 없습니다</li>`;
-  $("rosterList").querySelectorAll("button[data-e]").forEach(b=>b.onclick=()=>openEdit(m[+b.dataset.e]));
-  $("rosterList").querySelectorAll("button[data-u]").forEach(b=>b.onclick=()=>movePerson(m[+b.dataset.u],-1));
-  $("rosterList").querySelectorAll("button[data-d]").forEach(b=>b.onclick=()=>movePerson(m[+b.dataset.d],1));
-  $("rosterList").querySelectorAll("button[data-i]").forEach(b=>b.onclick=async()=>{
-    const p=m[+b.dataset.i];
+  let html=main.map((p,i)=>row(p,i,main.length,"main")).join("");
+  if(subs.length){
+    html+=`<li class="seprow"><span>자회사 직원</span><i></i></li>`+
+          subs.map((p,i)=>row(p,i,subs.length,"sub")).join("");
+  }
+  ul.innerHTML=html;
+  const pick=v=>{const s=String(v).split(":"); return (s[0]==="sub"?subs:main)[+s[1]];};
+  ul.querySelectorAll("button[data-e]").forEach(b=>b.onclick=()=>openEdit(pick(b.dataset.e)));
+  ul.querySelectorAll("button[data-u]").forEach(b=>b.onclick=()=>movePerson(pick(b.dataset.u),-1));
+  ul.querySelectorAll("button[data-d]").forEach(b=>b.onclick=()=>movePerson(pick(b.dataset.d),1));
+  ul.querySelectorAll("button[data-i]").forEach(b=>b.onclick=async()=>{
+    const p=pick(b.dataset.i);
     if(!await askOk(`${p.name} 님을 명단에서 지울까요?\n지난 식수 기록은 그대로 남습니다.`,"삭제")) return;
     removePerson(p);
   });
+  makeSortable(ul);
 }
+
 
 function drawRoster(){
   drawGuests(); drawRosterList();
@@ -3235,7 +3409,9 @@ function drawGuests(){
   box.hidden=!g.length;
   if(!g.length) return;
   $("guestList").innerHTML=g.map((p,i)=>
-    `<li><span class="ord">${i+1}</span>
+    `<li data-code="${esc(String(p.code).trim())}" data-band="guest">
+     <button class="grip" title="끌어서 옮기기">≡</button>
+     <span class="ord">${i+1}</span>
      <span><span class="pn">${esc(p.name)}</span>
      <span class="pd">${esc(p.dept||"")} · <em>${esc(p.code)}</em></span></span>
      <span class="movebox">
@@ -3257,6 +3433,7 @@ function drawGuests(){
     if(!await askOk(`${p.name} 님을 명단에서 지울까요?\n지난 식수 기록은 그대로 남습니다.`,"삭제")) return;
     removePerson(p);
   });
+  makeSortable($("guestList"));
 }
 let openLog=null;   // 펼쳐 놓은 끼니 (날짜|끼니)
 
@@ -3459,7 +3636,7 @@ function checkMealWindow(){
                 `<button type="button">${t}으로 바꾸기</button>`;
   bar.querySelector("button").onclick=()=>{meal=t;render()};
 }
-setInterval(()=>{if(!apiBase())return; flushQueue(); flushDel(); flushRoster();},60000);
+setInterval(()=>{if(!apiBase())return; flushQueue(); flushDel(); flushRoster(); flushOrder();},60000);
 
 /* 혹시 «바뀐 것 확인»을 놓쳤을 때를 대비한 안전망. 15분에 한 번만 통째로 맞춥니다. */
 async function syncGuard(){
