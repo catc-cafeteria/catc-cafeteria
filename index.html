@@ -1211,7 +1211,7 @@ function seedStamp(){                       // 파일 명단의 지문
    개인정보가 공개된 파일에 남지 않도록 하기 위해서입니다. */
 const SEED=[];
 const ADMIN_PIN="29bdd7c6";   // 관리자 비밀번호 해시
-const APP_VER="12.5";   // 파일을 고칠 때마다 이 값을 바꿉니다
+const APP_VER="12.6";   // 파일을 고칠 때마다 이 값을 바꿉니다
 const API_URL="https://script.google.com/macros/s/AKfycbxkABLLzLjUGReLibNLNguZ72Paw7imBmMxNS6slvcyrZhZRZp9nQdABLtk84OLhmUHzQ/exec";                       // 구글 스프레드시트 웹앱 주소 (배포 후 여기에 넣습니다)
 const API_KEY="kac-hangi-meal-2340";    // 서버 코드의 KEY 와 같아야 합니다
 const DEADLINE=[16,0];   // 석식 예약 마감 시각 (16:00)
@@ -2780,7 +2780,7 @@ async function parseMenuPdf(file){
     return {left,right};
   });
 
-  // 끼니 이름의 세로 위치
+  // 끼니 이름(아침·점심·저녁)의 세로 위치
   const rows=[];
   items.forEach(it=>{
     const k=MEAL_ROWS[it.s.replace(/\s/g,"")];
@@ -2793,27 +2793,86 @@ async function parseMenuPdf(file){
   days.forEach(d=>out[d.md]={dow:d.dow, meals:{조식:[],중식:[],석식:[]}});
   const headY=heads[0].y;
 
+  // 표 안의 «메뉴 글자»만 고릅니다
+  const cells=[];
   items.forEach(it=>{
     if(it.y>=headY-4) return;                      // 머리글 위쪽은 무시
     const txt=it.s.replace(/\s+/g," ").trim();
     if(!txt || /^교육인원$/.test(txt) || /^\d+$/.test(txt)) return;
     if(/원산지|상기 식단|과정|초기|향상/.test(txt)) return;
-    // 어느 칸인지
+    if(MEAL_ROWS[txt.replace(/\s/g,"")] && it.x < days[0].x-20) return;   // 끼니 이름 자체
     let di=-1;
     for(let i=0;i<bounds.length;i++){ if(it.x>=bounds[i].left && it.x<bounds[i].right){ di=i; break; } }
     if(di<0) return;
-    // 어느 끼니인지 (해당 y보다 위에 있는 가장 가까운 끼니 머리)
-    let meal=null, best=-1;
-    rows.forEach(r=>{ if(r.y+22>=it.y && r.y>best){ /* 아래 방향 */ } });
-    for(let i=0;i<rows.length;i++){
-      const top=rows[i].y+26;
-      const bottom=(i+1<rows.length)?rows[i+1].y+26:-99999;
-      if(it.y<=top && it.y>bottom){ meal=rows[i].meal; break; }
+    cells.push({txt, x:it.x, y:it.y, di});
+  });
+  if(!cells.length) throw new Error("메뉴를 읽지 못했습니다");
+
+  /* 같은 높이의 글자를 «한 줄»로 묶습니다.
+     칸마다 글자가 1~2pt 어긋나 있어 그대로 두면 줄이 쪼개집니다. */
+  const ys=cells.map(c=>c.y).sort((a,b)=>b-a);
+  const gaps=[];
+  for(let i=1;i<ys.length;i++){ const g=ys[i-1]-ys[i]; if(g>0.5) gaps.push(g); }
+  gaps.sort((a,b)=>a-b);
+  const med=gaps.length?gaps[Math.floor(gaps.length/2)]:11;
+  const tol=Math.max(2, Math.min(6, med*0.45));
+  const lineY=[];
+  ys.forEach(y=>{ if(!lineY.length || lineY[lineY.length-1]-y > tol) lineY.push(y); });
+  cells.forEach(c=>{
+    let bi=0, bd=Infinity;
+    lineY.forEach((y,i)=>{ const d=Math.abs(y-c.y); if(d<bd){ bd=d; bi=i; } });
+    c.line=bi;
+  });
+
+  /* 어느 줄까지가 어느 끼니인지 정합니다.
+     ───────────────────────────────────────────────────────────
+     예전에는 «끼니 이름보다 26pt 위까지»로 잘랐습니다. 그런데 표에서
+     끼니 이름은 칸 한가운데 있고 메뉴는 칸 위부터 적힙니다. 그래서
+     저녁 메뉴가 많아 칸이 높아지면 «저녁» 글자가 아래로 내려가고,
+     첫 번째 저녁 메뉴가 그 26pt 밖으로 밀려나 점심으로 올라갔습니다.
+
+     이제는 두 가지를 봅니다.
+      ① 칸과 칸 사이에는 테두리와 여백이 있어 줄 간격이 눈에 띄게 넓습니다.
+      ② 끼니 이름은 반드시 제 칸 안에 있어야 합니다.
+     ②를 만족하는 자리 중에서 ①이 가장 넓은 곳을 경계로 삼습니다. */
+  const m=rows.length, n=lineY.length;
+  const gapAt=i=>lineY[i-1]-lineY[i];          // i번째 줄 바로 위의 간격
+  const bnd=i=>(lineY[i-1]+lineY[i])/2;        // i번째 줄 바로 위의 경계선
+  let cut=[], 정상=(n>=m);
+  for(let i=0;i+1<m && 정상;i++){
+    const 아래=(i+1<m)?rows[i+1].y:-99999;
+    const 처음=cut.length?cut[cut.length-1]+1:1;
+    let 고른=-1, 넓이=-Infinity, 가운데=(rows[i].y+아래)/2, 차이=Infinity;
+    for(let c=처음;c<n-(m-i-2);c++){
+      const b=bnd(c);
+      if(!(b<rows[i].y && b>아래)) continue;    // 이름이 제 칸 밖으로 나가면 안 됩니다
+      const g=gapAt(c), dm=Math.abs(b-가운데);
+      if(g>넓이+0.5 || (Math.abs(g-넓이)<=0.5 && dm<차이)){ 넓이=g; 차이=dm; 고른=c; }
     }
-    if(!meal) return;
-    const key=days[di].md;
-    if(out[key].meals[meal].includes(txt)) return;
-    out[key].meals[meal].push(txt);
+    if(고른<0) 정상=false; else cut.push(고른);
+  }
+  if(!정상){                                    // 모양이 뜻밖이면 예전 방식으로
+    cut=[];
+    for(let i=0;i+1<m;i++){
+      const top=rows[i+1].y+26;
+      let e=0; lineY.forEach((y,j)=>{ if(y>top) e=j+1; });
+      cut.push(e);
+    }
+  }
+  cut.push(n);
+  const mealOf=line=>{
+    for(let i=0;i<m;i++){ if(line<cut[i]) return rows[i].meal; }
+    return rows[m-1].meal;
+  };
+
+  // 위에서 아래로, 왼쪽에서 오른쪽 차례로 담습니다
+  cells.sort((a,b)=> a.line-b.line || a.x-b.x);
+  cells.forEach(c=>{
+    const meal=mealOf(c.line);
+    const key=days[c.di].md;
+    if(!out[key] || !out[key].meals[meal]) return;
+    if(out[key].meals[meal].includes(c.txt)) return;
+    out[key].meals[meal].push(c.txt);
   });
 
   let total=0; Object.keys(out).forEach(k=>MEALS.forEach(m=>total+=out[k].meals[m].length));
@@ -2846,28 +2905,70 @@ function parseMenuXlsx(file){
 
         const MR={"아침":"조식","조식":"조식","점심":"중식","중식":"중식","저녁":"석식","석식":"석식"};
         const days={}; cols.forEach(c=>days[c.md]={dow:c.dow,meals:{조식:[],중식:[],석식:[]}});
-        let cur=null;
+
+        // 그 줄의 요일 칸 값들 (쓸모없는 것은 걸러 냅니다)
+        const 메뉴칸=r=>{
+          const row=g[r]||[];
+          const left=row.slice(0,cols[0].c).map(v=>String(v).replace(/\s/g,"")).join("");
+          if(/교육인원/.test(left)) return null;
+          const vals=cols.map(cc=>{
+            const v=String(row[cc.c]||"").trim();
+            if(!v || /^\d+$/.test(v) || /원산지|상기 식단/.test(v)) return "";
+            return v;
+          });
+          return vals.some(Boolean) ? vals : null;
+        };
+
+        // 끼니 이름이 적힌 줄
+        const labels=[];
         for(let r=hr+1;r<g.length;r++){
           const row=g[r]||[];
-          // 왼쪽 칸에서 끼니 이름을 찾습니다
           for(let c=0;c<cols[0].c;c++){
             const s=String(row[c]||"").replace(/\s/g,"");
-            if(MR[s]) cur=MR[s];
-            if(/^교육인원$/.test(s)) cur=cur;      // 인원 줄은 건너뜁니다
+            if(MR[s]){ labels.push({meal:MR[s], r}); break; }
           }
-          const leftTxt=row.slice(0,cols[0].c).map(v=>String(v).replace(/\s/g,"")).join("");
-          if(/교육인원/.test(leftTxt)) continue;
-          if(!cur) continue;
-          cols.forEach(cc=>{
-            const v=String(row[cc.c]||"").trim();
+        }
+        if(!labels.length) throw new Error("아침·점심·저녁 칸을 찾지 못했습니다");
+
+        // 세로로 병합된 끼니 이름 칸을 펼칩니다 (보통 식단표 모양)
+        const rowMeal={};
+        ((ws["!merges"])||[]).forEach(mg=>{
+          if(mg.s.c>=cols[0].c || mg.s.r<=hr) return;
+          const cell=ws[XLSX.utils.encode_cell({r:mg.s.r,c:mg.s.c})];
+          const s=cell?String(cell.w!==undefined?cell.w:(cell.v||"")).replace(/\s/g,""):"";
+          if(!MR[s]) return;
+          for(let rr=mg.s.r;rr<=mg.e.r;rr++) rowMeal[rr]=MR[s];
+        });
+
+        // 메뉴가 들어 있는 줄만 모읍니다
+        const lines=[];
+        for(let r=hr+1;r<g.length;r++){ const v=메뉴칸(r); if(v) lines.push({r, v}); }
+        if(!lines.length) throw new Error("메뉴를 읽지 못했습니다");
+
+        /* 끼니 이름 칸이 세로로 병합돼 있으면 그 범위를 그대로 믿습니다.
+           병합이 없으면 이름이 나온 줄부터 그 끼니로 봅니다. 이름이 칸 가운데에
+           적혀 있으면 그 위 줄이 앞 끼니로 올라갈 수 있으니, 엑셀로 올리실 때는
+           끼니 이름 칸을 세로로 병합해 두시는 편이 좋습니다. */
+        const band={};
+        let cur=null;
+        lines.forEach(ln=>{
+          if(rowMeal[ln.r]) cur=rowMeal[ln.r];
+          else { const L=labels.find(x=>x.r===ln.r); if(L) cur=L.meal; }
+          if(cur) band[ln.r]=cur;
+        });
+        const mealOfRow=r=>band[r]||null;
+
+        lines.forEach(ln=>{
+          const meal=mealOfRow(ln.r); if(!meal) return;
+          ln.v.forEach((v,i)=>{
             if(!v) return;
-            if(/^\d+$/.test(v)) return;
-            if(/원산지|상기 식단/.test(v)) return;
             v.split(/\n+/).map(x=>x.trim()).filter(Boolean).forEach(x=>{
-              if(!days[cc.md].meals[cur].includes(x)) days[cc.md].meals[cur].push(x);
+              const d=days[cols[i].md]; if(!d||!d.meals[meal]) return;
+              if(!d.meals[meal].includes(x)) d.meals[meal].push(x);
             });
           });
-        }
+        });
+
         let n=0; Object.keys(days).forEach(k=>["조식","중식","석식"].forEach(m=>n+=days[k].meals[m].length));
         if(!n) throw new Error("메뉴를 읽지 못했습니다");
         res({days, order:cols.map(c=>c.md)});
